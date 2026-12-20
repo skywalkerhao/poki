@@ -976,7 +976,16 @@ final class VoiceModel {
     private var inBackground = UIApplication.shared.applicationState == .background
 
     private var awaitingPhoneTaskReturn = false
+    /// In the background a finished turn keeps the conversation open for this long, and an idle
+    /// session with nothing to say closes at once; only a freshly background-started session waiting
+    /// for its opening utterance keeps the same short capture window.
     static let backgroundInitialUtteranceWindow: Duration = VoiceBackgroundIdlePolicy.initialUtteranceWindow
+    /// While a step Poki started is still running, a background conversation stays open and looks
+    /// again this often, so the microphone goes as the run ends and not in the middle of it.
+    static let runningTaskRecheck: Duration = .seconds(15)
+    /// However long a run takes, the conversation is not held open for ever: past this it ends, and
+    /// the next step of the task opens a new session as before.
+    static let runningTaskWindowCap: Duration = .seconds(30 * 60)
     /// How long an unconfirmed Codex `handoff_request` may hold the session busy before timing out
     /// back to idle when no backend turn starts (e.g. an empty handoff transcript).
     static let codexHandoffGrace: Duration = .seconds(10)
@@ -1122,6 +1131,9 @@ final class VoiceModel {
         self.hasSubscriptionBridge = codex != nil
         self.codex = codex ?? UnavailableSubscriptionVoice()
         self.localExecutor = localExecutor ?? VoiceLocalExecutor()
+        // In the foreground silence stays open until the owner ends it. In the background an idle
+        // session releases the microphone at once, a finished turn stays open for a while so the
+        // conversation can go on, and a running task keeps it open until the run is through.
         lifecycleObservers.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -2307,6 +2319,11 @@ final class VoiceModel {
     /// The answer has played and nothing it asked for is still running or still to be said.
     private var idle: Bool { link != nil && ready && !answerDue && !awaitingOpeningLiveReply }
 
+    /// In the background, an idle session with nothing to say releases the microphone and audio
+    /// session at once, a finished turn stays open for the continuation window so the owner can go
+    /// on, and a running task keeps the conversation open however long it takes. Freshly
+    /// background-started sessions waiting for an opening utterance keep a short initial listen
+    /// window. In the foreground, silence stays open.
     private func endIfDone() {
         if standardAudioYielded {
             guard !hasRunningVoiceTask else { return }
@@ -2321,6 +2338,7 @@ final class VoiceModel {
             inBackground: inBackground,
             isIdle: idle,
             awaitingPhoneTaskReturn: awaitingPhoneTaskReturn && !quietMode,
+            hasRunningTask: hasRunningVoiceTask,
             hasCompletedTurn: hasCompletedTurnInSession,
             hasUserTurn: hasUserTurnInSession,
             startedInBackgroundForInitialUtterance: startedInBackgroundForInitialUtterance,
@@ -2334,12 +2352,24 @@ final class VoiceModel {
         case .closeAfter(let delay, let reason):
             let number = session
             endWindow = Task { [weak self, time] in
-                await time.sleep(delay)
-                guard let self, !Task.isCancelled, number == session else { return }
-                endWindow = nil
-                guard inBackground, idle else { return }
-                log.add("voice", "\(reason) after \(delay): conversation ended")
-                stop()
+                var wait = delay
+                var waited = Duration.zero
+                while !Task.isCancelled {
+                    await time.sleep(wait)
+                    guard let self, !Task.isCancelled, number == session else { return }
+                    guard inBackground, idle else { endWindow = nil; return }
+                    waited += wait
+                    // The task the window was armed for is still going: look again shortly, so the
+                    // microphone goes as the run finishes rather than in the middle of it.
+                    if hasRunningVoiceTask, waited < Self.runningTaskWindowCap {
+                        wait = Self.runningTaskRecheck
+                        continue
+                    }
+                    endWindow = nil
+                    log.add("voice", "\(reason) after \(waited): conversation ended")
+                    stop()
+                    return
+                }
             }
         }
     }
