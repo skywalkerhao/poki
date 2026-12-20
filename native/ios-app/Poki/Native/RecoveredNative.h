@@ -12,6 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)receiveReply:(nullable NSError *)error;
 - (void)whenRepliesDrain:(dispatch_block_t)continuation;
 - (NSDictionary *)evidence;
+@property (nonatomic, readonly, nullable) NSError *replyError;
 @end
 
 @interface SRNativeSession : NSObject

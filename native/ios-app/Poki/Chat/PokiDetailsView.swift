@@ -800,6 +800,7 @@ struct SetupSettingsPage: View {
 struct AdvancedSettingsView: View {
     @Environment(AppModel.self) private var model
     @AppStorage(ActivityController.capturePermissionKey) private var allowAgentToHideLiveActivity = true
+    @AppStorage(PKAvoidAutomationModeDefaultsKey) private var avoidAutomationMode = false
 
     var body: some View {
         @Bindable var model = model
@@ -810,6 +811,23 @@ struct AdvancedSettingsView: View {
             } footer: {
                 Text("Poki can hide its Live Activity for a screenshot or recording. It returns after the task ends and you reopen Poki. Approvals and hand-offs still appear in notifications.")
                     .settingsFooter()
+            }
+
+            if model.automationPath == .inProcess {
+                Section {
+                    Toggle("Try Running Without Automation Banner", isOn: $avoidAutomationMode)
+                        .onChange(of: avoidAutomationMode) { _, enabled in
+                            PKInProcess.shared().resetAutomationModeFallback()
+                            if enabled {
+                                DispatchQueue.global(qos: .userInitiated).async {
+                                    _ = PKInProcess.shared().pauseAutomation()
+                                }
+                            }
+                        }
+                } footer: {
+                    Text("Experimental: keeps iOS Automation Mode off so the Automation Running banner stays away. If iOS refuses a tap, type, or button press, Poki automatically turns Automation Mode on and retries once.")
+                        .settingsFooter()
+                }
             }
 
             // Main's Runner section. The in-process path has no Poki Runner to start or stop (ESP-152).

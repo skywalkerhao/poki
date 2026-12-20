@@ -1174,8 +1174,11 @@ static NSInteger PKWorkspaceAppearanceOrder(NSArray<NSData *> *current, NSArray<
 }
 @end
 
+NSString *const PKAvoidAutomationModeDefaultsKey = @"poki.avoidAutomationMode";
+
 @implementation PKInProcess {
     SRNativeSession *_sessions;
+    BOOL _automationFallbackRequired;
     uint64_t _accessibilityGeneration;
     /// Only where XCTest's local device could not be rebuilt for a reopened session: an AX client
     /// made for that session. nil while the first session lasts, and whenever the device was rebuilt.
@@ -1609,14 +1612,51 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
     return nil;
 }
 
+- (void)resetAutomationModeFallback {
+    @synchronized (self) { _automationFallbackRequired = NO; }
+}
+
+- (BOOL)shouldAvoidAutomationMode {
+    BOOL enabled = [[NSUserDefaults standardUserDefaults] boolForKey:PKAvoidAutomationModeDefaultsKey];
+    @synchronized (self) { return enabled && !_automationFallbackRequired; }
+}
+
+- (nullable id)openPreferredSession:(NSError **)error {
+    if ([self shouldAvoidAutomationMode]) return [_sessions openWithoutAutomation:error];
+    return [_sessions prepare:error];
+}
+
+- (nullable id)fallbackEnableAutomationModeFor:(NSString *)action detail:(nullable NSString *)detail generation:(uint64_t *)generation error:(NSError **)error {
+    NSLog(@"PokiInProcess: %@ refused with Automation Mode off (%@); enabling Automation Mode and retrying once",
+          action, detail ?: @"unknown");
+    @synchronized (self) {
+        _automationFallbackRequired = YES;
+        _readableGeneration = 0;
+    }
+    id session = [_sessions prepare:error];
+    if (generation) *generation = _sessions.generation;
+    return session;
+}
+
 - (NSDictionary<NSString *, id> *)prepare {
-    NSError *error;
+    NSError *error = nil;
     NSTimeInterval started = NSProcessInfo.processInfo.systemUptime;
+    BOOL avoiding = [self shouldAvoidAutomationMode];
     id session = nil;
     @try {
-        session = [_sessions prepare:&error];
+        session = avoiding ? [_sessions openWithoutAutomation:&error] : [_sessions prepare:&error];
     } @catch (NSException *exception) {
         return @{@"ok": @NO, @"code": @"exception", @"detail": [NSString stringWithFormat:@"%@: %@", exception.name, exception.reason ?: @""]};
+    }
+    if (!session && avoiding) {
+        NSString *why = error.localizedDescription ?: @"no session";
+        error = nil;
+        @try {
+            session = [self fallbackEnableAutomationModeFor:@"prepare" detail:why generation:NULL error:&error];
+            avoiding = NO;
+        } @catch (NSException *exception) {
+            return @{@"ok": @NO, @"code": @"exception", @"detail": [NSString stringWithFormat:@"%@: %@", exception.name, exception.reason ?: @""]};
+        }
     }
     double seconds = NSProcessInfo.processInfo.systemUptime - started;
     if (!session) {
@@ -1631,11 +1671,28 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
     uint64_t generation = _sessions.generation;
     double warm = 0;
     NSString *unreadable = [self unreadableReason:generation warm:&warm];
+    if (unreadable && avoiding && ![_sessions automationOn]) {
+        error = nil;
+        @try {
+            session = [self fallbackEnableAutomationModeFor:@"readiness" detail:unreadable generation:&generation error:&error];
+        } @catch (NSException *exception) {
+            return @{@"ok": @NO, @"code": @"exception", @"detail": [NSString stringWithFormat:@"%@: %@", exception.name, exception.reason ?: @""]};
+        }
+        seconds = NSProcessInfo.processInfo.systemUptime - started;
+        if (!session) {
+            NSString *detail = error.localizedDescription ?: @"no session";
+            NSString *code = [error.domain isEqualToString:@"RecoveredNative"] ? error.localizedDescription : [NSString stringWithFormat:@"%@ %ld", error.domain ?: @"unknown", (long)error.code];
+            return @{@"ok": @NO, @"code": code ?: @"unknown", @"detail": detail, @"seconds": @(seconds)};
+        }
+        unreadable = [self unreadableReason:generation warm:&warm];
+    }
     if (unreadable) {
         return @{@"ok": @NO, @"code": @"session_unreadable", @"detail": unreadable, @"generation": @(generation),
                  @"seconds": @(seconds), @"warm_seconds": @(warm), @"device": [_sessions rebindDetail] ?: @"first"};
     }
-    return @{@"ok": @YES, @"generation": @(generation), @"reused": @(_sessions.enableWasReused), @"seconds": @(seconds), @"warm_seconds": @(warm),
+    return @{@"ok": @YES, @"generation": @(generation), @"reused": @(_sessions.enableWasReused),
+             @"automation_on": @([_sessions automationOn]),
+             @"seconds": @(seconds), @"warm_seconds": @(warm),
              @"device": [_sessions rebindDetail] ?: @"first"};
 }
 
@@ -1734,18 +1791,41 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
 
 /// The prepared session and its generation, or why there is none.
 - (id)current:(uint64_t *)generation outcome:(PKOutcome **)outcome {
-    NSError *error;
+    NSError *error = nil;
+    BOOL avoiding = [self shouldAvoidAutomationMode];
     id session = nil;
     @try {
-        session = [_sessions prepare:&error];
+        session = avoiding ? [_sessions openWithoutAutomation:&error] : [_sessions prepare:&error];
     } @catch (NSException *exception) {
         *outcome = [PKOutcome delivery:PKDeliveryNotSent code:@"exception" detail:exception.reason];
         return nil;
+    }
+    if (!session && avoiding) {
+        NSString *why = error.localizedDescription ?: @"no session";
+        error = nil;
+        @try {
+            session = [self fallbackEnableAutomationModeFor:@"current" detail:why generation:generation error:&error];
+            avoiding = NO;
+        } @catch (NSException *exception) {
+            *outcome = [PKOutcome delivery:PKDeliveryNotSent code:@"exception" detail:exception.reason];
+            return nil;
+        }
     }
     *generation = _sessions.generation;
     if (!session) { *outcome = [PKOutcome delivery:PKDeliveryNotSent code:error.localizedDescription ?: @"no_session" detail:nil]; return nil; }
     // A session opened here (testmanagerd ended the last one) reads before anything is sent to it.
     NSString *unreadable = [self unreadableReason:*generation warm:NULL];
+    if (unreadable && avoiding && ![_sessions automationOn]) {
+        error = nil;
+        @try {
+            session = [self fallbackEnableAutomationModeFor:@"current_readiness" detail:unreadable generation:generation error:&error];
+        } @catch (NSException *exception) {
+            *outcome = [PKOutcome delivery:PKDeliveryNotSent code:@"exception" detail:exception.reason];
+            return nil;
+        }
+        if (!session) { *outcome = [PKOutcome delivery:PKDeliveryNotSent code:error.localizedDescription ?: @"no_session" detail:nil]; return nil; }
+        unreadable = [self unreadableReason:*generation warm:NULL];
+    }
     if (unreadable) {
         *outcome = [PKOutcome delivery:PKDeliveryNotSent code:@"session_unreadable" detail:unreadable];
         return nil;
@@ -1771,8 +1851,13 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
     } else {
         id accepted = context.evidence[@"inputAccepted"];
         BOOL ok = [accepted isKindOfClass:NSNumber.class] && [accepted boolValue];
+        NSError *replyError = context.replyError;
+        NSString *detail = replyError
+            ? [NSString stringWithFormat:@"testmanagerd answered with an error: %@ (%@ %ld)",
+               replyError.localizedDescription ?: @"?", replyError.domain ?: @"?", (long)replyError.code]
+            : @"testmanagerd answered with an error";
         outcome = ok ? [PKOutcome delivery:PKDeliverySent code:nil detail:nil]
-                     : [PKOutcome delivery:PKDeliveryUnknown code:@"reply_error" detail:@"testmanagerd answered with an error"];
+                     : [PKOutcome delivery:PKDeliveryUnknown code:@"reply_error" detail:detail];
     }
     outcome.seconds = NSProcessInfo.processInfo.systemUptime - started;
     outcome.generation = generation;
@@ -1909,6 +1994,25 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
     }];
     [context markDispatched];
     PKOutcome *outcome = [self await:context timeout:timeout started:started generation:generation];
+    if ([outcome.code isEqualToString:@"reply_error"] && !check && [self shouldAvoidAutomationMode] && ![_sessions automationOn]) {
+        uint64_t retryGeneration = generation;
+        id upgraded = [self fallbackEnableAutomationModeFor:@"touch" detail:context.replyError.localizedDescription ?: outcome.detail generation:&retryGeneration error:NULL];
+        id retryProxy = [upgraded respondsToSelector:@selector(daemonProxy)] ? [upgraded daemonProxy] : nil;
+        if (upgraded && retryProxy && PKSignature(retryProxy, dispatch, "v", @[@"@", @"d", @"@?"])) {
+            SRActionContext *retryContext = [self contextFor:upgraded generation:retryGeneration];
+            NSError *retryCommitError = nil;
+            if ([retryContext commit:&retryCommitError]) {
+                NSTimeInterval retryStarted = NSProcessInfo.processInfo.systemUptime;
+                [retryContext beginReply];
+                [retryProxy _XCT_synthesizeEvent:record implicitConfirmationInterval:0 completion:^(NSError *replyError) {
+                    (void)[record class];
+                    [retryContext receiveReply:replyError];
+                }];
+                [retryContext markDispatched];
+                outcome = [self await:retryContext timeout:timeout started:retryStarted generation:retryGeneration];
+            }
+        }
+    }
     if ((workspace || companionTask) &&
         (workspace != self.selectedWorkspace || companionTask != self.duoCompanionTask || !PKSameDisplay(geometry, self.displayGeometry)))
         return [PKOutcome delivery:PKDeliveryUnknown code:@"split_view_changed_after_dispatch" detail:@"verify where the gesture landed"];
@@ -1946,6 +2050,18 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
         return [PKOutcome delivery:PKDeliveryNotSent code:error.localizedDescription ?: @"text_not_sent" detail:nil];
     }
     PKOutcome *outcome = [self await:context timeout:timeout started:started generation:generation];
+    if ([outcome.code isEqualToString:@"reply_error"] && [self shouldAvoidAutomationMode] && ![_sessions automationOn]) {
+        uint64_t retryGeneration = generation;
+        id upgraded = [self fallbackEnableAutomationModeFor:@"type" detail:context.replyError.localizedDescription ?: outcome.detail generation:&retryGeneration error:NULL];
+        if (upgraded) {
+            SRActionContext *retryContext = [self contextFor:upgraded generation:retryGeneration];
+            NSTimeInterval retryStarted = NSProcessInfo.processInfo.systemUptime;
+            NSError *retryError = nil;
+            if (SRInsertTextAtSpeed(upgraded, text, speed, retryContext, &retryError)) {
+                outcome = [self await:retryContext timeout:timeout started:retryStarted generation:retryGeneration];
+            }
+        }
+    }
     if ((workspace || companionTask) &&
         (companionTask != self.duoCompanionTask || !PKSameDisplay(display, self.displayGeometry)))
         return [PKOutcome delivery:PKDeliveryUnknown code:@"split_view_changed_after_dispatch" detail:@"verify the field before trying again"];
@@ -2051,7 +2167,7 @@ static BOOL PKSameWorkspace(PKWorkspace *a, PKWorkspace *b) {
             }
             // Session readiness itself takes a screenshot. Reuse its session here
             // without recursively starting another readiness check.
-            session = [_sessions prepare:NULL];
+            session = [self openPreferredSession:NULL];
             generation = _sessions.generation;
             if (![self refreshDuoFullScreenGeometryForSession:session generation:generation error:code]) return nil;
             sceneRevBefore = self.sceneDisplayGeometry.orientationRevision;
@@ -3463,7 +3579,17 @@ CGPoint PKWorkspaceLauncherPoint(NSDictionary<NSString *, NSArray<NSValue *> *> 
         static const uint32_t usages[] = {0, 0x40, 0xE9, 0xEA};
         id event = [NSClassFromString(@"XCDeviceEvent") deviceEventWithPage:0x0C usage:usages[button.intValue] duration:0.1];
         NSError *error = nil;
-        if (!event || ![device performDeviceEvent:event error:&error]) return error.localizedDescription ?: @"button_failed";
+        if (!event) return @"button_failed";
+        if (![device performDeviceEvent:event error:&error]) {
+            if ([self shouldAvoidAutomationMode] && ![_sessions automationOn]) {
+                if ([self fallbackEnableAutomationModeFor:@"press" detail:error.localizedDescription generation:NULL error:NULL]) {
+                    id retryDevice = [NSClassFromString(@"XCUIDevice") sharedDevice];
+                    error = nil;
+                    if ([retryDevice performDeviceEvent:event error:&error]) return nil;
+                }
+            }
+            return error.localizedDescription ?: @"button_failed";
+        }
         return nil;
     } @catch (NSException *e) {
         return [NSString stringWithFormat:@"%@: %@", e.name, e.reason];
@@ -3567,7 +3693,15 @@ static NSString *PKDaemonReply(NSTimeInterval seconds, void (^send)(void (^)(NSE
         BOOL launch = [action isEqualToString:@"launch"], activate = [action isEqualToString:@"activate"];
         if (!launch && !activate && ![action isEqualToString:@"terminate"]) return @"unknown_action";
         if (!launch && !activate) {
-            return PKDaemonReply(15, ^(void (^reply)(NSError *)) { [proxy _XCT_terminateApplicationWithBundleID:bundle completion:reply]; });
+            NSString *termError = PKDaemonReply(15, ^(void (^reply)(NSError *)) { [proxy _XCT_terminateApplicationWithBundleID:bundle completion:reply]; });
+            if (termError && ![termError isEqualToString:@"no_reply"] && [self shouldAvoidAutomationMode] && ![_sessions automationOn]) {
+                id upgraded = [self fallbackEnableAutomationModeFor:@"terminate" detail:termError generation:NULL error:NULL];
+                id retryProxy = [upgraded respondsToSelector:@selector(daemonProxy)] ? [upgraded daemonProxy] : nil;
+                if (retryProxy) {
+                    termError = PKDaemonReply(15, ^(void (^reply)(NSError *)) { [retryProxy _XCT_terminateApplicationWithBundleID:bundle completion:reply]; });
+                }
+            }
+            return termError;
         }
         BOOL (^inFront)(NSTimeInterval) = ^BOOL(NSTimeInterval seconds) {
             NSDate *by = [NSDate dateWithTimeIntervalSinceNow:seconds];
@@ -3594,6 +3728,16 @@ static NSString *PKDaemonReply(NSTimeInterval seconds, void (^send)(void (^)(NSE
             NSString *code = PKDaemonReply(30, ^(void (^reply)(NSError *)) {
                 [proxy _XCT_launchApplicationWithBundleID:bundle arguments:@[] environment:@{} completion:reply];
             });
+            if (code && ![code isEqualToString:@"no_reply"] && [self shouldAvoidAutomationMode] && ![_sessions automationOn]) {
+                id upgraded = [self fallbackEnableAutomationModeFor:action detail:code generation:NULL error:NULL];
+                id retryProxy = [upgraded respondsToSelector:@selector(daemonProxy)] ? [upgraded daemonProxy] : nil;
+                if (retryProxy) {
+                    proxy = retryProxy;
+                    code = PKDaemonReply(30, ^(void (^reply)(NSError *)) {
+                        [proxy _XCT_launchApplicationWithBundleID:bundle arguments:@[] environment:@{} completion:reply];
+                    });
+                }
+            }
             if (code) return sent ? @"not_in_front" : code;
             sent = YES;
             if (inFront(attempt ? 10 : 5)) return nil;

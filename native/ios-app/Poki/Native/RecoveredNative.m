@@ -167,6 +167,12 @@ static BOOL SRABI(id target, SEL selector, const char *result, NSArray<NSString 
     [_lock unlock];
     return result;
 }
+- (nullable NSError *)replyError {
+    [_lock lock];
+    NSError *error = _replyError;
+    [_lock unlock];
+    return error;
+}
 @end
 
 @implementation SRNativeSession {
@@ -266,8 +272,10 @@ static NSArray<NSString *> *SRSelectorsWith(Class cls, NSString *part) {
     [_lifecycleLock lock];
     id session = _observed;
     BOOL open = session && !_invalidated && _token != nil;
+    BOOL on = open && _enabled == session && _enabledGeneration == _generation;
     [_lifecycleLock unlock];
     if (!open) return @{@"paused": @NO, @"how": @"no session"};
+    if (!on) return @{@"paused": @YES, @"how": @"already off"};
     NSArray *offered = SRSelectorsWith([session class], @"utomation");
     BOOL paused = NO;
     NSString *how = @"none offered";
