@@ -564,7 +564,7 @@ final class Dictation: NSObject, AVSpeechSynthesizerDelegate {
         heard = ""
         guard let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else { throw VoiceError.realtime(0, AppLocalization.text(LocalizedStringResource("Speech recognition is not available right now."))) }
         let audio = AVAudioSession.sharedInstance()
-        try audio.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
+        try audio.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP, .duckOthers])
         try audio.setActive(true)
         observeAudioLifecycle()
         let request = SFSpeechAudioBufferRecognitionRequest()

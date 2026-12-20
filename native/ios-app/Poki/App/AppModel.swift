@@ -94,10 +94,12 @@ final class AppModel {
     /// passcode again.
     enum IdleSessionPolicy: Equatable {
         case close, pauseAutomation
-        /// iOS 18 to 26 run Poki on an XCTest session, and iOS asks for the passcode again for each new
-        /// one, so there the session stays and only Automation Mode goes off. iOS 27 keeps closing it.
+        /// iOS asks for the passcode again for a new XCTest session, so on every version the session
+        /// stays between tasks and only Automation Mode goes off; the owner enters the passcode once
+        /// (field report 2026-12-20 on iOS 27: asked for it at every task). A pause that fails still
+        /// closes the session, as before.
         static func forSystem(_ version: OperatingSystemVersion) -> IdleSessionPolicy {
-            version.majorVersion >= 27 ? .close : .pauseAutomation
+            .pauseAutomation
         }
     }
     let idleSessionPolicy: IdleSessionPolicy
@@ -488,7 +490,7 @@ final class AppModel {
         self.idleSessionPolicy = .forSystem(systemVersion)
         // iOS 27 lets a relaunched Poki open automation without the passcode while the boot's allowance
         // lasts, so a phone step from the background (Poki Anytime, an agent) does not wait for Poki in front.
-        if IdleSessionPolicy.forSystem(systemVersion) == .close, AutomationAllowance.saved(in: resolvedStorage)?.covers(boot: BootClock.current, at: Date()) == true {
+        if systemVersion.majorVersion >= 27, AutomationAllowance.saved(in: resolvedStorage)?.covers(boot: BootClock.current, at: Date()) == true {
             InProcessWDA.gate.withLock { $0.startedThisBoot = true }
         }
         self.requiresDiskImageCheck = !computerPrepared && (requiresDiskImageCheck ?? !Self.onSimulator)

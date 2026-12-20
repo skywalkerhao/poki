@@ -45,10 +45,13 @@ extension VoiceConnection {
 final class VoiceLink: NSObject, VoiceConnection, RTCPeerConnectionDelegate, RTCDataChannelDelegate, @unchecked Sendable {
     private static let configureWebRTCAudioDefaults: Void = {
         // Voice chat: echo cancellation on, so Poki's own voice from the speaker doesn't interrupt it.
+        // Ducks, and so mixes with, other apps' sound: a video that starts playing in the app Poki is
+        // operating (X, Instagram) no longer interrupts the conversation and takes the microphone while
+        // the task keeps running deaf to the owner (field report 2026-12-20: it kept scrolling X).
         let audio = RTCAudioSessionConfiguration.webRTC()
         audio.category = AVAudioSession.Category.playAndRecord.rawValue
         audio.mode = AVAudioSession.Mode.voiceChat.rawValue
-        audio.categoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
+        audio.categoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .duckOthers]
         RTCAudioSessionConfiguration.setWebRTC(audio)
     }()
 
@@ -131,7 +134,7 @@ final class VoiceLink: NSObject, VoiceConnection, RTCPeerConnectionDelegate, RTC
                 try session.setConfiguration(RTCAudioSessionConfiguration.webRTC())
             } catch {
                 AppLog.shared.add("voice", "RTCAudioSession configuration fallback: \(error.localizedDescription)")
-                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP, .duckOthers])
             }
         }
         try session.setActive(true)

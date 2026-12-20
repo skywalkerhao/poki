@@ -1118,7 +1118,7 @@ final class VoiceSocketLink: NSObject, VoiceConnection, URLSessionTaskDelegate, 
         if deactivateFirst {
             try? audio.setActive(false, options: .notifyOthersOnDeactivation)
         }
-        try audio.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
+        try audio.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP, .duckOthers])
         try audio.setActive(true)
         try? audio.setPreferredInputNumberOfChannels(1)
     }

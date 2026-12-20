@@ -151,7 +151,10 @@ enum KnownApps {
         KnownApp("com.tencent.QQMusic", icon: "qq-music", "QQ Music", "QQ音乐", "QQ音樂", aliases: ["QQ 音乐", "QQ 音樂"], category: .social),
         KnownApp("com.tencent.mqq", icon: "qq", "QQ", category: .social),
         KnownApp("com.laiwang.DingTalk", icon: "dingtalk", "DingTalk", "钉钉", "釘釘", category: .social),
-        KnownApp("com.bytedance.ee.lark", icon: "feishu", "Feishu", "飞书", "飛書", aliases: ["Lark"], category: .social),
+        // Lark is Feishu's international edition (com.larksuite.lark): an iPhone outside mainland China
+        // has that one, so "Lark" and "飞书" open whichever of the two is installed.
+        KnownApp("com.bytedance.ee.lark", icon: "feishu", "Feishu", "飞书", "飛書", aliases: ["Lark", "Lark Suite", "Larksuite"],
+                 otherIDs: ["com.larksuite.lark"], category: .social),
         KnownApp("com.tencent.ww", icon: "wecom", "WeCom", "企业微信", "企業微信", category: .social),
         KnownApp("com.baidu.BaiduMobile", icon: "baidu", "Baidu", "百度", category: .system),
         KnownApp("com.tencent.live4iphone", icon: "tencent-video", "Tencent Video", "腾讯视频", "騰訊視頻", category: .social),
