@@ -1,0 +1,107 @@
+# Builds an unsigned Poki IPA on a GitHub-hosted macOS runner, for Yohan's own iPhone.
+#
+# The upstream ios-ipa.yml and .github/actions/build-ipa are made for the project's own
+# self-hosted xcode-27 runner (a pinned Xcode 27.2 with the iOS 27.2 SDK, verified against
+# config/release-toolchain.json). A fork has no such runner, so this workflow is a smaller copy of
+# the same steps for a hosted image: it generates the project, builds the two Rust static libraries
+# for the phone, builds PokiExternal without signing, and packages the IPA without the release
+# toolchain check. Poki Setup on Yohan's Mac then signs that IPA for his team and installs it.
+#
+# The app links against whatever SDK the image carries. The only places Poki needs an iOS 27.1+ SDK
+# are the iPhone Duo's two displays (native/ios-app/Poki/Native/InProcess.m, guarded by
+# __IPHONE_OS_VERSION_MAX_ALLOWED); on a single-display iPhone an older SDK build works as before.
+name: Poki IPA (hosted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: CFBundleShortVersionString
+        required: false
+        default: ''
+      build:
+        description: CFBundleVersion
+        required: false
+        default: '9000'
+      edition:
+        description: external or local
+        required: false
+        default: external
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          set -euxo pipefail
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version || true
+          ls -d /Applications/Xcode*.app || true
+          which xcodegen || true
+          which rustup cargo || true
+
+      - name: Assets and project
+        run: |
+          set -euxo pipefail
+          native/ios-app/scripts/make-assets.sh
+          command -v xcodegen >/dev/null || brew install xcodegen
+          xcodegen generate --spec native/ios-app/project.yml
+          xcodegen generate --spec native/ios-app/project-external.yml
+
+      - name: Rust libraries for the phone
+        run: |
+          set -euxo pipefail
+          command -v rustup >/dev/null || brew install rustup
+          rustup default stable || rustup update stable --no-self-update
+          rustup target add aarch64-apple-ios
+          native/launcher/fetch-idevice.sh
+          cargo build --release --locked --target aarch64-apple-ios --manifest-path native/launcher/Cargo.toml
+          ls -la native/launcher/target/aarch64-apple-ios/release/libpoki_launcher.a
+          if [ -f native/codex-voice/build.sh ]; then
+            native/codex-voice/build.sh build aarch64-apple-ios
+            ls -la build/codex-voice/aarch64-apple-ios/target/aarch64-apple-ios/release/libpoki_codex_voice.a
+          fi
+
+      - name: Build and package (unsigned)
+        env:
+          EDITION: ${{ inputs.edition || 'external' }}
+          VERSION_IN: ${{ inputs.version }}
+          BUILD_IN: ${{ inputs.build }}
+        run: |
+          set -euo pipefail
+          mkdir -p build out
+          VERSION="${VERSION_IN:-$(tr -d ' \n' < native/ios-app/VERSION)}"
+          BUILD="${BUILD_IN:-$GITHUB_RUN_NUMBER}"
+          project=Poki
+          ipa=Poki-unsigned.ipa
+          if [ "$EDITION" = external ]; then project=PokiExternal; ipa=Poki-external-unsigned.ipa; fi
+          set -o pipefail
+          xcodebuild build \
+            -project "native/ios-app/$project.xcodeproj" -scheme Poki -configuration Release \
+            -destination generic/platform=iOS -derivedDataPath "build/app-$EDITION" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO ARCHS=arm64 \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD" \
+            POKI_SIRI_TOOLS_FLAG="" \
+            2>&1 | tee "build/app-$EDITION.log" | tail -n 250
+          native/ios-app/scripts/package-app.sh \
+            "build/app-$EDITION/Build/Products/Release-iphoneos/Poki.app" \
+            "$EDITION" "out/$ipa" "$VERSION" "$BUILD"
+          (cd out && shasum -a 256 *.ipa | tee SHA256SUMS)
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: poki-ipa
+          path: |
+            out/*.ipa
+            out/SHA256SUMS
+            build/app-*.log
+          if-no-files-found: warn
