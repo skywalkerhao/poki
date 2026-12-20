@@ -189,8 +189,9 @@ struct RemoteAudioPlaybackTracker: Sendable {
 }
 
 /// Pure decision policy for background voice idle shutdown.
-/// Preserves active foreground sessions, running tasks, and initial background capture windows,
-/// while closing immediately once a background turn or reply finishes or when an idle session backgrounds.
+/// Preserves active foreground sessions, running tasks, and initial background capture windows, and
+/// keeps a finished background turn open for `continuationWindow` so a conversation can go on; it
+/// closes at once only when an idle session is put in the background with nothing to say.
 enum VoiceBackgroundIdleAction: Equatable, Sendable {
     case keepOpen
     case closeImmediately(reason: String)
@@ -199,22 +200,33 @@ enum VoiceBackgroundIdleAction: Equatable, Sendable {
 
 struct VoiceBackgroundIdlePolicy: Sendable {
     static let initialUtteranceWindow: Duration = .seconds(15)
+    /// How long a conversation stays open after a turn completes, so the owner can go on talking
+    /// without the microphone being released and the conversation rebuilt between turns.
+    static let continuationWindow: Duration = .seconds(30)
 
     static func evaluate(
         inBackground: Bool,
         isIdle: Bool,
+        hasRunningTask: Bool,
         hasCompletedTurn: Bool,
         hasUserTurn: Bool,
         startedInBackgroundForInitialUtterance: Bool,
         openingBufferedDuration: Duration
     ) -> VoiceBackgroundIdleAction {
         guard inBackground, isIdle else { return .keepOpen }
+        // A task the conversation set going outlives the turn that asked for it. Ending the
+        // conversation there took the microphone and the automation session with it in the middle of
+        // a run (field report 2026-12-20: five turns in a row, each closed as its reply went quiet),
+        // so the run was cut in half and the next step had to open a new session first.
+        if hasRunningTask { return .keepOpen }
         if !hasCompletedTurn && !hasUserTurn && (startedInBackgroundForInitialUtterance || openingBufferedDuration > .zero) {
             let delay = initialUtteranceWindow + openingBufferedDuration
             return .closeAfter(delay: delay, reason: "no opening speech arrived in the background")
         }
         if hasCompletedTurn {
-            return .closeImmediately(reason: "background voice turn completed")
+            // Said again in time and the conversation goes on; silence for the window ends it, as a
+            // fresh background session's opening wait does.
+            return .closeAfter(delay: continuationWindow, reason: "background voice turn completed")
         }
         return .closeImmediately(reason: "voice session idle in the background")
     }
