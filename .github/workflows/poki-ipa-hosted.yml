@@ -38,6 +38,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The two Rust libraries take about half an hour; a second run reuses them when their sources
+      # are the same.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            native/launcher/target
+            build/codex-voice
+          key: poki-rust-${{ hashFiles('native/launcher/Cargo.toml', 'native/launcher/Cargo.lock', 'native/launcher/src/**', 'native/codex-voice/**') }}
+
       - name: Toolchain
         run: |
           set -euxo pipefail
@@ -55,6 +65,29 @@ jobs:
           command -v xcodegen >/dev/null || brew install xcodegen
           xcodegen generate --spec native/ios-app/project.yml
           xcodegen generate --spec native/ios-app/project-external.yml
+
+      # The hosted image carries Xcode 26.6 (iOS 26.5 SDK). Two declarations name types that only
+      # exist in the iOS 27 SDK (AppIntents' IntentExecutionTargets), so they are dropped for this
+      # build: what remains is the same app, with the intent's execution target left at its default.
+      # Running that build on an iPhone on iOS 27 changes nothing else.
+      - name: Accommodate the image's iOS SDK
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re
+          changes = 0
+          for rel in ("native/ios-app/Shared/PokiEntry.swift",):
+              p = pathlib.Path(rel)
+              s = p.read_text()
+              out = re.sub(
+                  r"\n[ \t]*@available\(iOS 27\.0, \*\)\n[ \t]*static var allowedExecutionTargets: IntentExecutionTargets \{[^\n]*\n",
+                  "\n", s)
+              if out != s:
+                  changes += 1
+                  p.write_text(out)
+                  print("patched", rel)
+          print("files patched:", changes)
+          PY
 
       - name: Rust libraries for the phone
         run: |
